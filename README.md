@@ -9,7 +9,7 @@ Find the Model Card++ for ReaSyn [here](model_card/overview.md).
 ReaSyn V3 is a stereo-aware synthetic pathway generation model for small molecules. Compared to ReaSyn V2, it trains 4x faster, runs inference 6-20x faster, reduces memory by 40x, and improves reconstruction accuracy from 25% to 43%.
 
 <p align="center">
-  <img src="assets/pareto_throughput_reconstruction.png" alt="Reconstruction rate against per-GPU throughput for ReaSyn V2 and V3 on 1,000 ChEMBL targets" width="760">
+  <img src="assets/pareto_throughput_reconstruction.png" alt="Reconstruction rate against inference time (GPU-seconds per molecule) for ReaSyn v3, ReaSyn v2, PrexSyn and SynFormer on 1,000 ChEMBL targets" width="760">
 </p>
 
 V3 reconstructs more of the ChEMBL test set than V2 while running roughly two orders of magnitude more targets per GPU-second.

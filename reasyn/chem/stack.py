@@ -13,6 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Reaction-stack generation backed by dicts of candidate-index lists."""
+
+
+from __future__ import annotations
+
 import dataclasses
 import itertools
 import random
@@ -23,39 +28,12 @@ import numpy as np
 
 from .matrix import ReactantReactionMatrix
 from .mol import Molecule
-from .reaction import Reaction
+from .reaction import Reaction, ReactionContainer
 
 
 _NumReactants: TypeAlias = int
 _MolOrRxnIndex: TypeAlias = int
 _TokenType: TypeAlias = tuple[_NumReactants, _MolOrRxnIndex]
-
-
-def _flatten(l):
-    for el in l:
-        if isinstance(el, list):
-            yield from _flatten(el)
-        else:
-            yield el
-
-
-@dataclasses.dataclass
-class _Node:
-    mol: Molecule
-    rxn: Reaction | None
-    token: _TokenType
-    children: list["_Node"]
-
-    def to_str(self, depth: int) -> str:
-        pad = " " * depth * 2
-        lines = [f"{pad}{self.mol.smiles}"]
-        if self.rxn is not None:
-            for c in self.children:
-                lines.append(f"{c.to_str(depth + 1)}")
-        return "\n".join(lines)
-
-    def __repr__(self) -> str:
-        return f"Node(\n{self.to_str(1)}\n)"
 
 
 class Stack:
@@ -143,13 +121,15 @@ class Stack:
     def push_topdown(self, mol_or_rxn: Molecule | Reaction, index: int) -> None:
         if isinstance(mol_or_rxn, Molecule):
             self._mols.insert(0, mol_or_rxn)
+            self._rxns.insert(0, None)
             self._tokens.insert(0, (0, index))
         else:
             self._mols.insert(0, None)
+            self._rxns.insert(0, mol_or_rxn)
             self._tokens.insert(0, (mol_or_rxn.num_reactants, index))
         self._seq_topdown.append((mol_or_rxn, index))
     
-    def final_seq_topdown(self) -> None:
+    def final_seq_topdown(self, product_limit: int | None = None) -> None:
         self._mols = []
         self._rxns = []
         self._tokens = []
@@ -160,7 +140,7 @@ class Stack:
             if isinstance(mol_or_rxn, Molecule):
                 self.push_mol(mol_or_rxn, index)
             else:
-                success = self.push_rxn(mol_or_rxn, index)
+                success = self.push_rxn(mol_or_rxn, index, product_limit=product_limit)
                 if not success:
                     break
         return success
@@ -197,117 +177,240 @@ class Stack:
         return len(self._stack)
 
 
-def create_init_stack(matrix: ReactantReactionMatrix, weighted_ratio: float = 0.0) -> Stack:
-    stack = Stack()
+@dataclasses.dataclass(slots=True)
+class IndexedReactantReactionSpace:
+    """Precomputed compatible building-block rows for each reaction role.
 
-    if weighted_ratio != 0.0:
-        prob_w = matrix.reactant_count[matrix.seed_reaction_indices].astype(np.float32)
-        prob_w = prob_w / prob_w.sum()
-        prob_u = np.ones_like(prob_w) / len(prob_w)
-        prob = weighted_ratio * prob_w + (1 - weighted_ratio) * prob_u
-        rxn_index: int = np.random.choice(matrix.seed_reaction_indices, p=prob)
-    else:
-        rxn_index = random.choice(matrix.seed_reaction_indices)
-    rxn_col = matrix.matrix[:, rxn_index]
-    rxn = matrix.reactions[rxn_index]
+    ``candidate_indices[reaction_index][role_index]`` is a Python ``list`` of
+    every compatible building-block row. Route generation samples these lists
+    directly and never scans a full compatibility-matrix column.
+    """
 
-    if rxn.num_reactants == 2:
-        m1 = np.random.choice(np.bitwise_and(rxn_col, 0b01).nonzero()[0])
-        m2 = np.random.choice(np.bitwise_and(rxn_col, 0b10).nonzero()[0])
-        if random.randint(0, 1) % 2 == 1:
-            m1, m2 = m2, m1
-        stack.push_mol(matrix.reactants[m1], m1)
-        stack.push_mol(matrix.reactants[m2], m2)
-    elif rxn.num_reactants == 1:
-        m = np.random.choice(rxn_col.nonzero()[0])
-        stack.push_mol(matrix.reactants[m], m)
-    elif rxn.num_reactants == 3:
-        m1 = np.random.choice(np.bitwise_and(rxn_col, 0b001).nonzero()[0])
-        m2 = np.random.choice(np.bitwise_and(rxn_col, 0b010).nonzero()[0])
-        m3 = np.random.choice(np.bitwise_and(rxn_col, 0b100).nonzero()[0])
-        m1, m2, m3 = random.sample([m1, m2, m3], 3)
-        stack.push_mol(matrix.reactants[m1], m1)
-        stack.push_mol(matrix.reactants[m2], m2)
-        stack.push_mol(matrix.reactants[m3], m3)
+    reactants: tuple[Molecule, ...]
+    reactions: ReactionContainer
+    candidate_indices: dict[int, list[list[int]]]
+    reaction_reactant_counts: list[int]
+    seed_reaction_indices: list[int]
 
-    stack.push_rxn(rxn, rxn_index)
-    return stack
+    @classmethod
+    def from_matrix(
+        cls,
+        matrix: ReactantReactionMatrix,
+        num_building_blocks: int | None = None,
+    ) -> "IndexedReactantReactionSpace":
+        """Build the one-time inverted index from a compatibility matrix."""
+
+        size = len(matrix.reactants) if num_building_blocks is None else int(
+            num_building_blocks
+        )
+        if not 0 < size <= len(matrix.reactants):
+            raise ValueError(
+                "num_building_blocks must be in "
+                f"[1, {len(matrix.reactants)}], got {size}"
+            )
+
+        matrix_values = matrix.matrix[:size]
+        candidate_indices: dict[int, list[list[int]]] = {}
+        for reaction_index, reaction in enumerate(matrix.reactions):
+            reaction_column = matrix_values[:, reaction_index]
+            candidate_indices[reaction_index] = [
+                np.flatnonzero(
+                    np.bitwise_and(reaction_column, 1 << role_index)
+                ).tolist()
+                for role_index in range(reaction.num_reactants)
+            ]
+
+        # Match ReactantReactionMatrix's existing selection semantics exactly.
+        # In particular, the main-branch implementation treats all non-unary
+        # seed reactions as requiring the two low role bits.
+        full_flags = np.asarray(
+            [
+                0b01 if reaction.num_reactants == 1 else 0b11
+                for reaction in matrix.reactions
+            ],
+            dtype=np.uint8,
+        )
+        populated_flags = np.bitwise_or.reduce(matrix_values, axis=0)
+        seed_reaction_indices = np.flatnonzero(
+            full_flags == populated_flags
+        ).tolist()
+        reaction_reactant_counts = np.count_nonzero(
+            matrix_values, axis=0
+        ).astype(np.int64).tolist()
+
+        return cls(
+            reactants=matrix.reactants[:size],
+            reactions=matrix.reactions,
+            candidate_indices=candidate_indices,
+            reaction_reactant_counts=reaction_reactant_counts,
+            seed_reaction_indices=seed_reaction_indices,
+        )
+
+    @property
+    def num_building_blocks(self) -> int:
+        return len(self.reactants)
+
+    @property
+    def num_candidate_indices(self) -> int:
+        return sum(
+            len(candidates)
+            for role_candidates in self.candidate_indices.values()
+            for candidates in role_candidates
+        )
+
+    def candidates(self, reaction_index: int, role_index: int) -> list[int]:
+        return self.candidate_indices[reaction_index][role_index]
+
+    def sample_reactant_index(self, reaction_index: int, role_index: int) -> int:
+        candidates = self.candidates(reaction_index, role_index)
+        if not candidates:
+            raise ValueError(
+                f"Reaction {reaction_index} role {role_index} has no candidates"
+            )
+        return candidates[int(np.random.randint(len(candidates)))]
 
 
-def expand_stack(stack: Stack, matrix: ReactantReactionMatrix):
-    matches = matrix.reactions.match_reactions(random.choice(list(stack.get_top())))
-    if len(matches) == 0:
-        return stack, False
-    rxn_index = random.choice(list(matches.keys()))
-    reactant_flag = 1 << matches[rxn_index][0]
-
-    rxn_col = matrix.matrix[:, rxn_index]
-    if np.any(rxn_col >= 4):
-        # Case of tri-mol reaction
-        all_reactants = 0b111
-        remaining_reactants = all_reactants ^ reactant_flag
-        reactant_1 = remaining_reactants & 0b001  # Isolate the 001 bit
-        reactant_2 = remaining_reactants & 0b010  # Isolate the 010 bit
-        reactant_3 = remaining_reactants & 0b100  # Isolate the 100 bit
-        valid_reactants = [reactant for reactant in [reactant_1, reactant_2, reactant_3] if reactant != 0]
-        s_indices_1 = np.logical_and(rxn_col != 0, (rxn_col & valid_reactants[0]) == valid_reactants[0]).nonzero()[0]
-        s_indices_2 = np.logical_and(rxn_col != 0, (rxn_col & valid_reactants[1]) == valid_reactants[1]).nonzero()[0]
-        s_indices_1, s_indices_2 = random.sample([s_indices_1, s_indices_2], 2)
-        s_index1 = np.random.choice(s_indices_1)
-        stack.push_mol(matrix.reactants[s_index1], s_index1)
-        s_index2 = np.random.choice(s_indices_2)
-        stack.push_mol(matrix.reactants[s_index2], s_index2)
-        rxn_success = stack.push_rxn(matrix.reactions[rxn_index], rxn_index)
-    else:
-        # case of uni- and bi-mol reaction
-        s_indices = np.logical_and(rxn_col != 0, rxn_col != reactant_flag).nonzero()[0]
-        
-        # Case of uni-mol reaction
-        if len(s_indices) == 0:
-            return stack, False
-
-        # Case of bi-mol reaction
-        s_index = np.random.choice(s_indices)
-        stack.push_mol(matrix.reactants[s_index], s_index)
-        # NOTE: when using the comprehensive reaction template sets, the new reactions are not guaranteed suceed.
-        #       This is a bug and should be fixed.
-        #       To avoid wrong results temporarily, we check the reaction outcome here.
-        rxn_success = stack.push_rxn(matrix.reactions[rxn_index], rxn_index)
-    return stack, rxn_success
-
-
-def create_stack(
-    matrix: ReactantReactionMatrix,
-    max_num_reactions: int = 5,
-    max_num_atoms: int = 80,
-    init_stack_weighted_ratio: float = 0.0,
+def create_init_stack(
+    space: IndexedReactantReactionSpace,
+    weighted_ratio: float = 0.0,
 ) -> Stack:
-    stack = create_init_stack(matrix, weighted_ratio=init_stack_weighted_ratio)
-    for _ in range(1, max_num_reactions):
-        stack, changed = expand_stack(stack, matrix)
-        if not changed:
-            break
-        if max(map(lambda m: m.num_atoms, stack.get_top())) > max_num_atoms:
-            break
+    """Create an initial stack without a compatibility-column scan."""
+
+    stack = Stack()
+    if not space.seed_reaction_indices:
+        raise ValueError("Indexed reaction space has no seedable reactions")
+    if weighted_ratio != 0.0:
+        probability_weighted = np.asarray(
+            [
+                space.reaction_reactant_counts[reaction_index]
+                for reaction_index in space.seed_reaction_indices
+            ],
+            dtype=np.float32,
+        )
+        probability_weighted /= probability_weighted.sum()
+        probability_uniform = np.ones_like(probability_weighted) / len(
+            probability_weighted
+        )
+        probability = (
+            weighted_ratio * probability_weighted
+            + (1 - weighted_ratio) * probability_uniform
+        )
+        rxn_index = int(
+            np.random.choice(space.seed_reaction_indices, p=probability)
+        )
+    else:
+        rxn_index = random.choice(space.seed_reaction_indices)
+
+    reaction = space.reactions[rxn_index]
+    if reaction.num_reactants == 1:
+        reactant_index = space.sample_reactant_index(rxn_index, 0)
+        stack.push_mol(
+            space.reactants[reactant_index],
+            reactant_index,
+        )
+    elif reaction.num_reactants == 2:
+        first_index = space.sample_reactant_index(rxn_index, 0)
+        second_index = space.sample_reactant_index(rxn_index, 1)
+        if random.randint(0, 1) % 2 == 1:
+            first_index, second_index = second_index, first_index
+        for reactant_index in (first_index, second_index):
+            stack.push_mol(
+                space.reactants[reactant_index],
+                reactant_index,
+            )
+    elif reaction.num_reactants == 3:
+        reactant_indices = [
+            space.sample_reactant_index(rxn_index, role_index)
+            for role_index in range(3)
+        ]
+        for reactant_index in random.sample(reactant_indices, 3):
+            stack.push_mol(
+                space.reactants[reactant_index],
+                reactant_index,
+            )
+    else:
+        raise ValueError(
+            f"Unsupported reaction arity: {reaction.num_reactants}"
+        )
+
+    stack.push_rxn(reaction, rxn_index, product_limit=4)
     return stack
+
+
+def expand_stack(
+    stack: Stack,
+    space: IndexedReactantReactionSpace,
+) -> tuple[Stack, bool]:
+    """Expand a stack by sampling precomputed role candidate lists."""
+
+    matches = space.reactions.match_reactions(random.choice(list(stack.get_top())))
+    if not matches:
+        return stack, False
+
+    reaction_index = random.choice(list(matches.keys()))
+    reaction = space.reactions[reaction_index]
+    matched_role = matches[reaction_index][0]
+
+    if reaction.num_reactants == 1:
+        return stack, False
+    if reaction.num_reactants == 2:
+        missing_role = 1 if matched_role == 0 else 0
+        if not space.candidates(reaction_index, missing_role):
+            return stack, False
+        reactant_index = space.sample_reactant_index(
+            reaction_index, missing_role
+        )
+        stack.push_mol(
+            space.reactants[reactant_index],
+            reactant_index,
+        )
+    elif reaction.num_reactants == 3:
+        missing_roles = [
+            role_index for role_index in range(3) if role_index != matched_role
+        ]
+        if any(
+            not space.candidates(reaction_index, role_index)
+            for role_index in missing_roles
+        ):
+            return stack, False
+        for role_index in random.sample(missing_roles, 2):
+            reactant_index = space.sample_reactant_index(
+                reaction_index, role_index
+            )
+            stack.push_mol(
+                space.reactants[reactant_index],
+                reactant_index,
+            )
+    else:
+        raise ValueError(
+            f"Unsupported reaction arity: {reaction.num_reactants}"
+        )
+
+    reaction_success = stack.push_rxn(reaction, reaction_index, product_limit=4)
+    return stack, reaction_success
 
 
 def create_stack_step_by_step(
-    matrix: ReactantReactionMatrix,
+    space: IndexedReactantReactionSpace,
     min_num_reactions: int = 1,
     max_num_reactions: int = 5,
     max_num_atoms: int = 80,
     init_stack_weighted_ratio: float = 0.0,
 ) -> Iterable[Stack]:
-    stack = create_init_stack(matrix, weighted_ratio=init_stack_weighted_ratio)
+    """Generate a route using only the precomputed dict/list index."""
+
+    stack = create_init_stack(
+        space,
+        weighted_ratio=init_stack_weighted_ratio,
+    )
     if min_num_reactions == 1:
         yield stack
-    for i in range(1, max_num_reactions):
-        stack, changed = expand_stack(stack, matrix)
+    for reaction_depth in range(1, max_num_reactions):
+        stack, changed = expand_stack(stack, space)
         if changed:
-            if i >= min_num_reactions - 1:
+            if reaction_depth >= min_num_reactions - 1:
                 yield stack
         else:
             break
-        if max(map(lambda m: m.num_atoms, stack.get_top())) > max_num_atoms:
+        if max(molecule.num_atoms for molecule in stack.get_top()) > max_num_atoms:
             break

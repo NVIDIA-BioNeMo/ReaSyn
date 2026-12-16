@@ -16,9 +16,8 @@
 import torch
 from torch import nn
 
+from reasyn.models.packed_encoder import PackedCausalTransformerEncoder
 from reasyn.models.positional_encoding import PositionalEncoding
-from reasyn.models.time_embedder import TimestepEmbedder    # for EditFlow
-from reasyn.models.transformer_rope import TransformerDecoderLayerRoPE  # for EditFlow
 
 
 class Decoder(nn.Module):
@@ -29,75 +28,54 @@ class Decoder(nn.Module):
         dim_feedforward: int = 2048,
         num_layers: int = 6,
         pe_max_len: int = 32,
+        enc_pe_max_len: int = 32,
         output_norm: bool = False,
         vocab_size: int = 272,
-        use_causal_mask: bool = False,
-        use_time_embed: bool = False,   # for EditFlow
     ) -> None:
         super().__init__()
-        self.use_causal_mask = use_causal_mask
-        self.use_time_embed = use_time_embed
         self.in_token = nn.Embedding(vocab_size, d_model)
-        if use_time_embed:
-            self.te_dec = TimestepEmbedder(d_model)
-            layer = TransformerDecoderLayerRoPE
-        else:
-            self.pe_dec = PositionalEncoding(d_model=d_model, max_len=pe_max_len)
-            layer = nn.TransformerDecoderLayer
-
-        self.dec = nn.TransformerDecoder(
-            decoder_layer=layer(
-                d_model=d_model,
-                nhead=nhead,
-                dim_feedforward=dim_feedforward,
-                batch_first=True,
-                norm_first=True,
-            ),
-            num_layers=num_layers,
-            norm=nn.LayerNorm(d_model) if output_norm else None,
+        self.enc_pe_max_len = enc_pe_max_len
+        self.pe_dec = PositionalEncoding(d_model=d_model, max_len=pe_max_len + enc_pe_max_len)
+        
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            batch_first=True,
+            norm_first=True,
         )
-
-    def embed(self, tokens: torch.Tensor) -> torch.Tensor:
-        emb_token = self.in_token(tokens)
-        if not self.use_time_embed:   # no pe_dec (absolute PE) for EditFlow
-            emb_token = self.pe_dec(emb_token)
-        return emb_token
+        encoder_norm = nn.LayerNorm(d_model) if output_norm else None
+        # Pack non-pad tokens so causal SDPA can use FlashAttention without a
+        # dense key-padding mask, while remaining equivalent to masked attention.
+        self.dec = PackedCausalTransformerEncoder(
+            encoder_layer=encoder_layer,
+            num_layers=num_layers,
+            norm=encoder_norm,
+        )
 
     def forward(
         self,
         code: torch.Tensor | None,
-        code_padding_mask: torch.Tensor | None,
+        code_padding_mask: torch.Tensor,
         tokens: torch.Tensor,
         token_padding_mask: torch.Tensor | None = None,
-        t: torch.Tensor | None = None   # for EditFlow
     ) -> torch.Tensor:
-        bsz, seqlen = tokens.size()
+        # during sampling
+        code = torch.hstack([code, torch.zeros(code.shape[0],
+                                                self.enc_pe_max_len - code.shape[1],
+                                                code.shape[2], device=code.device)])
+        
+        x = self.in_token(tokens)
+        x = torch.hstack([code, x])
+        x = self.pe_dec(x)
+        
+        code_padding_mask = torch.hstack([code_padding_mask, torch.full((code_padding_mask.shape[0],
+                                                                        self.enc_pe_max_len - code_padding_mask.shape[1]),
+                                                                        True, device=code_padding_mask.device)])
+        
+        if token_padding_mask is None:
+            token_padding_mask = torch.full((tokens.shape[0], tokens.shape[1]), False, device=x.device)
+        token_padding_mask = torch.hstack([code_padding_mask, token_padding_mask])
 
-        x = self.embed(tokens)
-        if t is not None and self.use_time_embed:
-            x = x + self.te_dec(t)
-
-        causal_mask = (
-            nn.Transformer.generate_square_subsequent_mask(
-                sz=x.size(1),
-                dtype=x.dtype,
-                device=x.device,
-            )
-            if self.use_causal_mask else None
-        )
-        tgt_key_padding_mask = (
-            torch.zeros(
-                [bsz, seqlen],
-                dtype=x.dtype,
-                device=x.device,
-            ).masked_fill_(token_padding_mask, -torch.finfo(x.dtype).max)
-            if token_padding_mask is not None else None
-        )
-        y = self.dec(
-            tgt=x,
-            memory=code,
-            tgt_mask=causal_mask,
-            tgt_key_padding_mask=tgt_key_padding_mask,
-            memory_key_padding_mask=code_padding_mask,
-        )   # (bsz, seq_len, d_model)
+        y = self.dec(src=x, src_key_padding_mask=token_padding_mask)
         return y

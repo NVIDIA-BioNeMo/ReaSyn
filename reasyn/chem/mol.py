@@ -15,11 +15,13 @@
 
 import dataclasses
 import hashlib
+import multiprocessing as mp
 import os
 import pathlib
 from collections.abc import Iterable, Sequence
 from functools import cache, cached_property, partial
 from typing import Literal, overload
+import ast
 
 import numpy as np
 import pandas as pd
@@ -43,11 +45,24 @@ class FingerprintOption:
     morgan_n_bits: int = 256
     # RDKit
     rdkit_fp_size: int = 2048
+    # Compute backend: "rdkit" (CPU, dense per-bit vectors) or "nvmolkit" (GPU, packed 32-bit words)
+    engine: str = "rdkit"
 
     def __post_init__(self):
-        supported_types = ("morgan", "rdkit", "gobbi_pharm2d")
+        supported_types = ("morgan", "rdkit", "gobbi_pharm2d", 'morgan_isomeric')
         if self.type not in supported_types:
             raise ValueError(f"Unsupported fingerprint type: {self.type}")
+        supported_engines = ("rdkit", "nvmolkit")
+        if self.engine not in supported_engines:
+            raise ValueError(f"Unsupported fingerprint engine: {self.engine}. Choose from {supported_engines}")
+        if self.engine == "nvmolkit":
+            # nvmolkit only implements plain Morgan with a fixed set of bit sizes.
+            if self.type != "morgan":
+                raise ValueError(f"nvmolkit engine only supports type='morgan', got '{self.type}'")
+            if self.morgan_n_bits not in (128, 256, 512, 1024, 2048):
+                raise ValueError(
+                    f"nvmolkit engine requires morgan_n_bits in {{128, 256, 512, 1024, 2048}}, got {self.morgan_n_bits}"
+                )
 
     @classmethod
     def morgan_for_tanimoto_similarity(cls):
@@ -79,7 +94,7 @@ class FingerprintOption:
 
     @property
     def dim(self) -> int:
-        if self.type == "morgan":
+        if self.type == "morgan" or self.type == 'morgan_isomeric':
             return self.morgan_n_bits
         elif self.type == "rdkit":
             return self.rdkit_fp_size
@@ -124,6 +139,10 @@ class Molecule:
         return Chem.MolToSmiles(self._rdmol, canonical=True, isomericSmiles=False)
 
     @cached_property
+    def csmiles_isomeric(self) -> str:
+        return Chem.MolToSmiles(self._rdmol, canonical=True, isomericSmiles=True)
+
+    @cached_property
     def num_atoms(self) -> int:
         return self._rdmol.GetNumAtoms()
 
@@ -144,6 +163,9 @@ class Molecule:
     def tokenize_csmiles(self) -> torch.Tensor:
         return torch.tensor(tokenize_smiles(self.csmiles), dtype=torch.long)
 
+    def tokenize_csmiles_isomeric(self) -> torch.Tensor:
+        return torch.tensor(tokenize_smiles(self.csmiles_isomeric), dtype=torch.long)
+
     @overload
     def get_fingerprint(self, option: FingerprintOption) -> np.ndarray:
         ...
@@ -163,6 +185,8 @@ class Molecule:
     def _get_fingerprint(self, option: FingerprintOption, as_bitvec: bool):
         if option.type == "morgan":
             bit_vec = AllChem.GetMorganFingerprintAsBitVect(self._rdmol, option.morgan_radius, option.morgan_n_bits)
+        elif option.type == "morgan_isomeric":
+            bit_vec = AllChem.GetMorganFingerprintAsBitVect(self._rdmol, option.morgan_radius, option.morgan_n_bits, useChirality=True)
         elif option.type == "rdkit":
             bit_vec = Chem.RDKFingerprint(self._rdmol, fpSize=option.rdkit_fp_size)
         elif option.type == "gobbi_pharm2d":
@@ -212,6 +236,58 @@ class Molecule:
         return hashlib.sha256(self.csmiles.encode()).digest()
 
 
+def _canonicalize_rdmol(rdmol: Chem.Mol | None, major_only: bool) -> Molecule | None:
+    if rdmol is None:
+        return None
+    mol = Molecule.from_rdmol(rdmol)
+    if major_only:
+        mol = mol.major_molecule
+    # Extracting the largest dot-separated component can still produce
+    # an RDKit-invalid fragment for unusual catalog records.  Skip it
+    # before canonicalization instead of aborting the entire import.
+    if not mol.is_valid:
+        return None
+    return mol
+
+
+def _canonicalize_smiles_chunk(lines: list[str], major_only: bool) -> list[tuple[str, str]]:
+    out = []
+    for line in lines:
+        # Same record parsing as Chem.SmilesMolSupplier defaults: first space/tab field is the SMILES.
+        fields = line.split()
+        if not fields:
+            continue
+        mol = _canonicalize_rdmol(Chem.MolFromSmiles(fields[0]), major_only)
+        if mol is not None:
+            out.append((mol.smiles, mol.csmiles_isomeric))
+    return out
+
+
+def _read_smiles_file_parallel(
+    path: pathlib.Path,
+    major_only: bool,
+    num_workers: int,
+    show_pbar: bool,
+    pbar_fn,
+    chunk_size: int = 10_000,
+) -> Iterable[tuple[str, str]]:
+    with open(path) as fh:
+        lines = fh.read().splitlines()[1:]  # first line is the title, as in SmilesMolSupplier
+    chunks = [lines[i : i + chunk_size] for i in range(0, len(lines), chunk_size)]
+    del lines
+    # fork: workers only run RDKit, and inherit the module state without re-importing torch.
+    ctx = mp.get_context("fork")
+    with ctx.Pool(num_workers) as pool:
+        results = pool.imap(partial(_canonicalize_smiles_chunk, major_only=major_only), chunks)
+        pbar = pbar_fn(total=sum(len(c) for c in chunks)) if show_pbar else None
+        for chunk, result in zip(chunks, results):
+            yield from result
+            if pbar is not None:
+                pbar.update(len(chunk))
+        if pbar is not None:
+            pbar.close()
+
+
 def read_mol_file(
     path: os.PathLike,
     major_only: bool = True,
@@ -219,8 +295,33 @@ def read_mol_file(
     show_pbar: bool = True,
     smiles_col: str | None = None,
     pbar_fn=partial(tqdm, desc="Reading"),
+    num_workers: int | None = None,
+    parallel_min_bytes: int = 10_000_000,
 ) -> Iterable[Molecule]:
+    """Read, canonicalize and deduplicate molecules from a .sdf/.smi/.txt/.csv file.
+
+    ``.smi``/``.txt`` files of at least ``parallel_min_bytes`` are canonicalized across
+    ``num_workers`` processes (default: all available CPUs; ``1`` disables it). The yielded
+    molecules and their order are the same as the single-process path.
+    """
     path = pathlib.Path(path)
+    if num_workers is None:
+        num_workers = len(os.sched_getaffinity(0))
+    if (
+        num_workers > 1
+        and path.suffix in (".smi", ".txt")
+        and path.stat().st_size >= parallel_min_bytes
+    ):
+        visited_p: set[str] = set()
+        for smiles, csmiles in _read_smiles_file_parallel(path, major_only, num_workers, show_pbar, pbar_fn):
+            if drop_duplicates and csmiles in visited_p:
+                continue
+            mol = Molecule(smiles)
+            mol.__dict__["csmiles"] = csmiles  # prefill the cached_property
+            yield mol
+            visited_p.add(csmiles)
+        return
+
     if path.suffix == ".sdf":
         f = Chem.SDMolSupplier(str(path))
     elif path.suffix == ".smi" or path.suffix == ".txt":
@@ -243,11 +344,11 @@ def read_mol_file(
     else:
         f_iter = f
     for rdmol in f_iter:
-        if rdmol is not None:
-            mol = Molecule.from_rdmol(rdmol)
-            if major_only:
-                mol = mol.major_molecule
-            if drop_duplicates and mol.csmiles in visited:
-                continue
-            yield mol
-            visited.add(mol.csmiles)
+        mol = _canonicalize_rdmol(rdmol, major_only)
+        if mol is None:
+            continue
+        canonical_smiles = mol.csmiles_isomeric
+        if drop_duplicates and canonical_smiles in visited:
+            continue
+        yield mol
+        visited.add(canonical_smiles)

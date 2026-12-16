@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pickle
 import pytorch_lightning as pl
 from omegaconf import OmegaConf
 from torch.nn import functional as F
+import torch
 
 from reasyn.chem.fpindex import FingerprintIndex
 from reasyn.chem.matrix import ReactantReactionMatrix
@@ -29,6 +29,7 @@ class Wrapper(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters({"config": OmegaConf.to_container(config)})
         self.model = ReaSyn(config.model)
+        self.enc_pe_max_len = config.model.encoder.pe_max_len
         
     @property
     def config(self):
@@ -37,12 +38,9 @@ class Wrapper(pl.LightningModule):
     def setup(self, stage: str) -> None:
         super().setup(stage)
 
-        with open(self.config.chem.rxn_matrix, "rb") as f:
-            self.rxn_matrix: ReactantReactionMatrix = pickle.load(f)
+        self.rxn_matrix: ReactantReactionMatrix = torch.load(self.config.chem.rxn_matrix, weights_only=False)
+        self.fpindex: FingerprintIndex = torch.load(self.config.chem.fpindex, weights_only=False)
 
-        with open(self.config.chem.fpindex, "rb") as f:
-            self.fpindex: FingerprintIndex = pickle.load(f)
-            
     def configure_optimizers(self):
         optimizer = get_optimizer(self.config.train.optimizer, self.model)
         if "scheduler" in self.config.train:
@@ -60,6 +58,7 @@ class Wrapper(pl.LightningModule):
             tokens=batch['tokens'],
             token_padding_mask=batch['token_padding_mask']
         )[:, :-1].contiguous()
+        logits = logits[:, self.enc_pe_max_len:].contiguous()
         target = batch["tokens"][:, 1:].contiguous()
         # smiles_mask_rev is False for MOL tokens
         smiles_mask_rev = batch["smiles_mask_rev"][:, 1:].contiguous()

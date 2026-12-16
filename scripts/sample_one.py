@@ -21,18 +21,16 @@ from reasyn.chem.mol import Molecule
 
 
 if __name__ == "__main__":
-    # input = Molecule('Fc1cscc1CN1CCC(C2CCCOC2)CC1')
-    input = Molecule('O=C(Nc1ccc(F)cc1)N(Cc1noc(C2CC2)n1)c1ccc(Cl)cc1Cl')
+    input = Molecule('Fc1cscc1CN1CCC(C2CCCOC2)CC1')
+    # input = Molecule('O=C(Nc1ccc(F)cc1)N(Cc1noc(C2CC2)n1)c1ccc(Cl)cc1Cl')
     
     t_start = time()
     df = run_sampling_one(
         input=input,
-        model_path=['data/trained_model/nv-reasyn-ar-166m-v2.ckpt', 'data/trained_model/nv-reasyn-eb-174m-v2.ckpt'],
-        exhaustiveness=4,
-        search_width=2,
-        num_cycles=2,
-        num_editflow_samples=100,
-        num_editflow_samples=10,
+        model_path='data/trained_model/nv-reasyn-142m-v3.ckpt',
+        exhaustiveness=8,
+        search_width=4,
+        num_cycles=12,
     )
     print(df)
     print(f'{time() - t_start:.2f} sec elapsed')

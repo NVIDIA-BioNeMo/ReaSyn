@@ -15,7 +15,7 @@
 
 import os
 import pathlib
-import pickle
+import torch
 import tempfile
 from collections.abc import Iterable
 from functools import cached_property
@@ -48,6 +48,20 @@ class ReactantReactionMatrix:
         self._reactants = tuple(reactants)
         self._reactions = tuple(reactions)
         self._matrix = self._init_matrix(matrix)
+        
+        # check whether candidate reactants exist for each reaction
+        candidate_exist = []
+        for reaction_index, reaction in enumerate(self._reactions):
+            reaction_column = self._matrix[:, reaction_index]
+            _candidate_exist = True
+            for role_index in range(reaction.num_reactants):
+                candidate = np.flatnonzero(
+                    np.bitwise_and(reaction_column, 1 << role_index)
+                )
+                _candidate_exist = _candidate_exist and candidate.size != 0
+            candidate_exist.append(_candidate_exist)
+        self._reactions = tuple(np.array(self._reactions)[candidate_exist])
+        self._matrix = self._matrix[:, candidate_exist]
 
     def _init_matrix(self, matrix: np.ndarray | os.PathLike | None, batch_size: int = 1024) -> np.ndarray:
         if isinstance(matrix, np.ndarray):
@@ -73,7 +87,7 @@ class ReactantReactionMatrix:
                 for start in tqdm(range(0, len(self._reactants), batch_size), desc="Create matrix")
             )
             return np.array(matrix)
-
+            
     @property
     def reactants(self) -> tuple[Molecule, ...]:
         return self._reactants
@@ -109,6 +123,5 @@ def create_reactant_reaction_matrix_cache(
         mols = [m for m in mols if m.smiles not in excl_smiles]
     m = ReactantReactionMatrix(mols, rxns)
     if cache_path is not None:
-        with open(cache_path, "wb") as f:
-            pickle.dump(m, f)
+        torch.save(m, cache_path)
     return m

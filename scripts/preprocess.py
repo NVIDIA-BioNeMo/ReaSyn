@@ -33,17 +33,32 @@ def preprocess(model_config: DictConfig):
         out_rxn = pathlib.Path(model_config.chem.rxn_matrix)
     
     out_fp = pathlib.Path(model_config.chem.fpindex)
+    fp_option = FingerprintOption(**model_config.chem.fp_option)
     if not out_fp.exists() or click.confirm(f"{out_fp} already exists. Overwrite?"):
         out_fp.parent.mkdir(parents=True, exist_ok=True)
 
-        fp_option = FingerprintOption(**model_config.chem.fp_option)
+        # For the nvmolkit engine, source the packed (num_bb, n_bits // 32) fingerprints from a
+        # precomputed .npy when chem.fpindex_npy is given; otherwise compute them on the GPU.
+        packed_fp_path = None
+        if fp_option.engine == "nvmolkit" and "fpindex_npy" in model_config.chem:
+            _npy = pathlib.Path(model_config.chem.fpindex_npy)
+            if _npy.exists():
+                packed_fp_path = _npy
+            else:
+                print(f"[preprocess] fpindex_npy {_npy} not found; computing packed fingerprints on GPU.")
+
         fpindex = create_fingerprint_index_cache(
             molecule_path=building_block_path,
             cache_path=out_fp,
             fp_option=fp_option,
+            packed_fp_path=packed_fp_path,
         )
         print(f"Number of molecules: {len(fpindex.molecules)}")
-        print(f"Saved index to {out_fp}")
+        if fp_option.engine == "nvmolkit":
+            src = f"from {packed_fp_path}" if packed_fp_path is not None else "computed on GPU"
+            print(f"Saved packed-only nvmolkit index {tuple(fpindex._packed_fp.shape)} ({src}) to {out_fp}")
+        else:
+            print(f"Saved index to {out_fp}")
 
     if 'rxn_matrix' in model_config.chem:
         if not out_rxn.exists() or click.confirm(f"{out_rxn} already exists. Overwrite?"):

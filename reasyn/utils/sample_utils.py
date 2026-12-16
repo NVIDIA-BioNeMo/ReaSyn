@@ -17,12 +17,19 @@ import torch
 import numpy as np
 import dataclasses
 import time
+import editdistance
 
 from reasyn.chem.fpindex import FingerprintIndex
 from reasyn.chem.matrix import ReactantReactionMatrix
 from reasyn.chem.mol import Molecule
 from reasyn.chem.reaction import Reaction
+from reasyn.chem.smiles_repair import repair_smiles
 from reasyn.chem.stack import Stack
+
+# Cap on products kept per ``Stack.push_rxn``. Each stack level holds the *set* of products of its
+# reaction, and ``push_rxn`` runs the reaction over every pair of the two top sets, so uncapped
+# sets can make a single call take many seconds.
+PRODUCT_LIMIT = 20
 
 
 @dataclasses.dataclass
@@ -89,14 +96,22 @@ def get_reactants(
         use_edit_distance: bool = False) -> list[list[_ReactantItem]]:
     if isinstance(mol, str):
         mol = Molecule(mol)
-    
+
+    # Dispatch on the index backend: nvmolkit -> GPU Tanimoto, rdkit -> L1 (query_cuda).
+    query_fn = (
+        fpindex.query_nvmolkit
+        if getattr(fpindex._fp_option, "engine", "rdkit") == "nvmolkit"
+        else fpindex.query_cuda
+    )
+
     if mol._rdmol is None:
         if not use_edit_distance:
             return None
-        query_res = fpindex.query_cuda(q=mol.smiles, k=topk)[0]
+        query_res = query_fn(q=mol.smiles, k=topk)[0]
     else:
         fp = torch.Tensor(mol.get_fingerprint(option=fpindex._fp_option))
-        query_res = fpindex.query_cuda(q=fp[None, :], k=topk)[0]
+        query_res = query_fn(q=fp[None, :], k=topk)[0]
+
     mols = np.array([q.molecule for q in query_res])
     mol_idxs = np.array([q.index for q in query_res])
     distances = np.array([q.distance for q in query_res])
@@ -110,6 +125,74 @@ def get_reactants(
             for mol, mol_idx, score in zip(mols, mol_idxs, scores)]
 
 
+def _query_res_to_items(query_res) -> list[_ReactantItem]:
+    """Turn one query's raw results into a score-sorted list of ``_ReactantItem`` (same
+    scoring/ordering as :func:`get_reactants`)."""
+    mols = np.array([q.molecule for q in query_res])
+    mol_idxs = np.array([q.index for q in query_res])
+    distances = np.array([q.distance for q in query_res])
+    scores = 1.0 / (distances + 0.1)
+
+    sorted_indices = (-scores).argsort()
+    mols = mols[sorted_indices]
+    mol_idxs = mol_idxs[sorted_indices]
+    scores = scores[sorted_indices]
+    return [_ReactantItem(reactant=mol, index=mol_idx, score=score)
+            for mol, mol_idx, score in zip(mols, mol_idxs, scores)]
+
+
+def get_reactants_batch(
+        mols: list[str | Molecule],
+        fpindex: FingerprintIndex,
+        topk=1,
+        use_edit_distance: bool = False,
+        repair: list[bool] | None = None) -> list[list[_ReactantItem] | None]:
+    """Batched counterpart of :func:`get_reactants`.
+
+    Runs a single fingerprint query for every valid molecule in ``mols`` and returns one
+    result per input (aligned by position). Invalid molecules (``_rdmol is None``) fall back
+    to the per-query string edit-distance path when ``use_edit_distance`` is set, otherwise
+    yield ``None`` -- matching the single-query behaviour of :func:`get_reactants`.
+
+    ``repair`` (aligned with ``mols``) marks invalid inputs to first run through
+    :func:`reasyn.chem.smiles_repair.repair_smiles`; those that repair join the fingerprint
+    query, and only the rest take the fallback above.
+    """
+    mols = [Molecule(m) if isinstance(m, str) else m for m in mols]
+    if repair is not None:
+        for i, m in enumerate(mols):
+            if repair[i] and m._rdmol is None:
+                fixed = repair_smiles(m.smiles)
+                if fixed is not None:
+                    mols[i] = Molecule(fixed)
+
+    # Dispatch on the index backend: nvmolkit -> GPU Tanimoto, rdkit -> L1 (query_cuda).
+    query_fn = (
+        fpindex.query_nvmolkit
+        if getattr(fpindex._fp_option, "engine", "rdkit") == "nvmolkit"
+        else fpindex.query_cuda
+    )
+
+    results: list[list[_ReactantItem] | None] = [None] * len(mols)
+
+    valid_pos = [i for i, m in enumerate(mols) if m._rdmol is not None]
+    if valid_pos:
+        fps = torch.stack([
+            torch.Tensor(mols[i].get_fingerprint(option=fpindex._fp_option))
+            for i in valid_pos
+        ], dim=0)  # (n_valid, dim)
+        query_res_batch = query_fn(q=fps, k=topk)
+        for pos, query_res in zip(valid_pos, query_res_batch):
+            results[pos] = _query_res_to_items(query_res)
+
+    if use_edit_distance:
+        for i, m in enumerate(mols):
+            if m._rdmol is None:
+                results[i] = _query_res_to_items(query_fn(q=m.smiles, k=topk)[0])
+
+    return results
+
+
 def get_reactions(reaction_logits: torch.Tensor, rxn_matrix: ReactantReactionMatrix, topk=None) -> list[list[_ReactionItem]]:
     if topk is None:
         topk = len(rxn_matrix.reactions)
@@ -120,7 +203,6 @@ def get_reactions(reaction_logits: torch.Tensor, rxn_matrix: ReactantReactionMat
             for idx, score in zip(sorted_indices, reaction_probs)]
 
 
-# don't consider INT
 def action_string_to_stack(pathway, rxn_matrix: ReactantReactionMatrix):
     mol_or_rxn_list = pathway.split(';')
     stack = Stack()
@@ -149,7 +231,11 @@ def get_sub_stacks(stack: Stack, num_samples: int = 1, topdown: bool = False):
             rxns, rxn_idxs = stack._rxns[:idx], stack.get_rxn_idx_seq()[:idx]
         
         sub_stack = Stack()
-        for mol, mol_idx, rxn, rxn_idx in zip(mols, mol_idxs, rxns, rxn_idxs):
+        items = list(zip(mols, mol_idxs, rxns, rxn_idxs))
+        if topdown:
+            # push_topdown inserts at the front, so replay in generation order (last item first)
+            items = items[::-1]
+        for mol, mol_idx, rxn, rxn_idx in items:
             if rxn is not None:
                 push_fn = sub_stack.push_topdown if topdown else sub_stack.push_rxn
                 push_fn(rxn, rxn_idx)

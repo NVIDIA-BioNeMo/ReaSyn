@@ -114,7 +114,19 @@ class Reaction:
         return self._reaction.IsMoleculeProduct(mol._rdmol)
 
     def __call__(self, reactants: Sequence[Molecule]) -> list[Molecule]:
-        products = [Molecule.from_rdmol(p[0]) for p in self._reaction.RunReactants([m._rdmol for m in reactants])]
+        rdmol_reactants = [m._rdmol for m in reactants]
+        if any(rdmol is None for rdmol in rdmol_reactants):
+            return []
+        try:
+            raw_products = self._reaction.RunReactants(rdmol_reactants)
+        except Exception:
+            return []
+        products = []
+        for p in raw_products:
+            try:
+                products.append(Molecule.from_rdmol(p[0]))
+            except Exception:
+                continue
         products = [p for p in products if p.is_valid]
         return products
 
@@ -160,5 +172,8 @@ def read_reaction_file(path: os.PathLike) -> list[Reaction]:
             line = line.strip()
             if not line:
                 continue
-            reactions.append(Reaction(line))
+            reaction = Reaction(line)
+            if reaction.num_reactants > 3:  # exclude reactions with more than 3 reactants
+                continue
+            reactions.append(reaction)
     return reactions

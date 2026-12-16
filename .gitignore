@@ -1,11 +1,7 @@
 __pycache__
 .DS_Store
+.cache
+.vscode
 logs
+lightning_logs
 results
-*.tab
-oracle
-*.ckpt
-tmp*
-data/edit_bridge
-data/processed/zinc250k_2048
-poetry.lock

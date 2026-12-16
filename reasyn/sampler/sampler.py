@@ -13,14 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 import copy
 from collections.abc import Iterable
 from functools import cached_property
 from multiprocessing.synchronize import Lock
 import pandas as pd
 import torch
-import torch.nn.functional as F
 import numpy as np
 
 from reasyn.chem.fpindex import FingerprintIndex
@@ -28,14 +26,10 @@ from reasyn.chem.matrix import ReactantReactionMatrix
 from reasyn.chem.mol import FingerprintOption, Molecule
 from reasyn.data.collate import apply_collate, collate_tokens
 from reasyn.data.common import featurize_stack
-from reasyn.chem.featurize import decode_smiles, decode_tokens, TokenType
+from reasyn.chem.featurize import decode_smiles, TokenType
 from reasyn.models.reasyn import ReaSyn
-from reasyn.utils.editflow_utils import apply_ins_del_operations, get_adaptive_h
-from reasyn.utils.sample_utils import get_reactants, get_reactions, \
-    TimeLimit, PredictResult, State, ProductInfo, action_string_to_stack, get_sub_stacks
-
-
-RXN_PATTERN = re.compile('R\d+')
+from reasyn.utils.sample_utils import PRODUCT_LIMIT, get_reactants, get_reactions, \
+    TimeLimit, PredictResult, State, ProductInfo, get_sub_stacks
 
 
 class Sampler:
@@ -44,10 +38,11 @@ class Sampler:
         fpindex: FingerprintIndex,
         rxn_matrix: ReactantReactionMatrix,
         mol: Molecule,
-        model: list[ReaSyn, ReaSyn],
+        model: ReaSyn,
         factor: int = 16,
         max_active_states: int = 256,
         exact_break: bool = True,
+        mol_ebb: Molecule | None = None,
         mols_to_filter=None,
         filter_sim: float = 0.8
     ) -> None:
@@ -55,15 +50,18 @@ class Sampler:
         self._fpindex = fpindex
         self._rxn_matrix = rxn_matrix
 
-        self.model, self.model_editflow = model
-        assert self.model.model_type == 'autoregressive'
-        assert self.model_editflow.model_type == 'editflow'
+        self.model = model
         self.device = next(iter(self.model.parameters())).device
         
         self._mol = mol
-        smiles = mol.tokenize_csmiles()
+        # smiles = mol.tokenize_csmiles()
+        smiles = mol.tokenize_csmiles_isomeric()
         self._smiles = smiles[None].to(self.device)
         
+        if mol_ebb is not None:
+            assert self.model.use_ebb, 'Model is not trained using EBB!'
+        self._mol_ebb = mol_ebb
+
         self._factor = factor
         self._max_active_states = max_active_states
         self.exact_break = exact_break
@@ -84,11 +82,6 @@ class Sampler:
     def code(self) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.inference_mode():
             return self.model.encoder(self._smiles)
-    
-    @cached_property
-    def code_editflow(self) -> tuple[torch.Tensor, torch.Tensor]:
-        with torch.inference_mode():
-            return self.model_editflow.encoder(self._smiles)
         
     def _sort_states(self) -> None:
         self._active.sort(key=lambda s: s.score, reverse=True)
@@ -104,20 +97,14 @@ class Sampler:
         # remove duplicated states
         self._finished = list({state.stack.get_action_string(): state for state in self._finished}.values())
 
-    def _collate_editflow(self, feat_list: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-        spec_tokens = {"tokens": collate_tokens}
-        return apply_collate(spec_tokens, feat_list, self.model_editflow.max_len)
-        
     def evolve(
         self,
         gpu_lock: Lock | None = None,
         time_limit: TimeLimit | None = None,
         max_evolve_steps: float = 8,
         num_cycles: int = 1,
-        num_editflow_samples: int = 10,
-        num_editflow_steps: int = 100,
     ) -> None:
-        for i in range(num_cycles * 3):
+        for i in range(num_cycles * 2):
             if time_limit is not None and time_limit.exceeded():
                 break
 
@@ -128,55 +115,46 @@ class Sampler:
 
             self._finished.sort(key=lambda s: s.score, reverse=True)
             
-            if i % 3 == 2:  # EF
-                if self._finished:
-                    self._evolve_editflow(gpu_lock=gpu_lock, num_samples=num_editflow_samples)
-
-            else:    # use BU and TD AR models alternatively
-                sampling_direction = 'bu' if i % 3 == 0 else 'td'
-                
-                if self._finished:
-                    finished = [state for state in self._finished if state.stack.count_reactions()] # at least one reaction
-                    if finished:
-                        scores = np.array([state.score for state in finished])
-                        if scores.sum() == 0:
-                            scores = np.ones_like(scores)
-                        scores /= scores.sum()
-                        self._active = []
-                        for _ in range(self._max_active_states):
-                            stack_to_repredict = np.random.choice(finished, p=scores).stack
-                            sub_stack = get_sub_stacks(stack=stack_to_repredict,
-                                                       num_samples=1, topdown=sampling_direction == 'td')[0]
-                            self._active.append(State(sub_stack))
-                    
-                for _ in range(max_evolve_steps):
-                    self._evolve_ar_singlestep(gpu_lock=gpu_lock, time_limit=time_limit,
-                                               sampling_direction=sampling_direction)
-                    if self.exact_break:
-                        max_sim = max([state.score for state in self._finished] or [-1])
-                        if max_sim == 1.0:
-                            break
+            sampling_direction = 'bu' if i % 2 == 0 else 'td'
             
+            if self._finished:
+                finished = [state for state in self._finished if state.stack.count_reactions()] # at least one reaction
+                if finished:
+                    scores = np.array([state.score for state in finished])
+                    if scores.sum() == 0:
+                        scores = np.ones_like(scores)
+                    scores /= scores.sum()
+                    self._active = []
+                    for _ in range(self._max_active_states):
+                        stack_to_repredict = np.random.choice(finished, p=scores).stack
+                        sub_stack = get_sub_stacks(stack=stack_to_repredict,
+                                                    num_samples=1, topdown=sampling_direction == 'td')[0]
+                        self._active.append(State(sub_stack))
+                        
+            for _ in range(max_evolve_steps):
+                self._evolve_singlestep(gpu_lock=gpu_lock, time_limit=time_limit,
+                                           sampling_direction=sampling_direction)
+                if self.exact_break:
+                    max_sim = max([state.score for state in self._finished] or [-1])
+                    if max_sim == 1.0:
+                        break
             self._finished.sort(key=lambda s: s.score, reverse=True)
             
     @torch.no_grad()
-    def _predict_ar(
+    def _predict(
         self,
         code: torch.Tensor | None,
         code_padding_mask: torch.Tensor | None,
         tokens: torch.Tensor,
         temperature_token: float = 0.1,
         use_edit_distance: bool = True,
-        sampling_direction: str = 'bu'
     ):
-        def _sample_token(tokens, enforce_td=False):
+        def _sample_token(tokens):
             token_logits = self.model.sample(
                 code=code,
                 code_padding_mask=code_padding_mask,
                 tokens=tokens,
                 token_padding_mask=None)
-            if enforce_td:
-                token_logits[:, :TokenType.RXN_MIN] = -torch.inf     # RXN tokens only
             token_sampled = torch.multinomial(
                 torch.nn.functional.softmax(token_logits / temperature_token, dim=-1),
                 num_samples=1,
@@ -190,10 +168,8 @@ class Sampler:
             sampled_item = None
         else:
             tokens = tokens[None, :]
-            # for TD first token
-            enforce_td = sampling_direction == 'td' and tokens.shape[-1] == 1
-            token_sampled, token_logits = _sample_token(tokens, enforce_td=enforce_td)
-            
+            token_sampled, token_logits = _sample_token(tokens)
+
         # latter condition for BU (TokenType.MOL_START is given at the start)
         if token_sampled == TokenType.MOL_START or tokens[:, -1] == TokenType.MOL_START:
             sampled_type = 'BB'
@@ -216,11 +192,11 @@ class Sampler:
         
         return PredictResult(sampled_type, sampled_item)
 
-    def _evolve_ar_singlestep(
+    def _evolve_singlestep(
         self,
         gpu_lock: Lock | None = None,
         time_limit: TimeLimit | None = None,
-        sampling_direction: str = 'bu'
+        sampling_direction: str = 'bu',
     ) -> None:
         if len(self._active) == 0:
             return
@@ -230,10 +206,11 @@ class Sampler:
                 state.stack,
                 end_token=False,
                 sampling_direction=sampling_direction,
+                use_isomeric=True,
             )
             for state in self._active
         ]
-        
+
         if gpu_lock is not None:
             gpu_lock.acquire()
 
@@ -246,14 +223,10 @@ class Sampler:
                 break
             
             tokens = feat['tokens'].to(self.device)
-            if sampling_direction == 'bu' and len(tokens) == 1: # for BU
-                tokens = torch.hstack([tokens, torch.tensor([TokenType.MOL_START]).to(self.device)])
-        
-            result = self._predict_ar(
+            result = self._predict(
                 code=code,
                 code_padding_mask=code_padding_mask,
                 tokens=tokens,
-                sampling_direction=sampling_direction
             )
             sampled_type, sampled_item = result.sampled_type, result.sampled_item
             
@@ -290,7 +263,7 @@ class Sampler:
                         new_state = copy.deepcopy(base_state)
                         for j in range(i, len(sampled_item)):  # try until success
                             reaction, rxn_idx, score = sampled_item[j]
-                            success = new_state.stack.push_rxn(reaction, rxn_idx)
+                            success = new_state.stack.push_rxn(reaction, rxn_idx, product_limit=PRODUCT_LIMIT)
                             if success:
                                 # intermediate filtering
                                 filtered = False
@@ -318,138 +291,7 @@ class Sampler:
         self._sort_states()
         
         if sampling_direction == 'td':
-            [state.stack.final_seq_topdown() for state in finished]
-        self._add_finished_states(finished)
-
-        if gpu_lock is not None:
-            gpu_lock.release()
-
-    @torch.inference_mode()
-    def _predict_editflow(
-        self,
-        code: torch.Tensor | None,
-        code_padding_mask: torch.Tensor | None,
-        tokens: torch.Tensor,
-        num_steps: int = 100,
-        softmax_temp: float = 1.,
-        use_edit_distance: bool = True,
-    ):
-        xt = tokens # x0
-        decoded_all = [decode_tokens(xt[0])]
-        
-        delta_h = 1 / num_steps
-        t = torch.zeros((tokens.shape[0], 1), device=tokens.device)
-        
-        for _ in range(num_steps):
-            x_pad_mask = (xt == TokenType.END)
-            ut, ins_logits, sub_logits = self.model_editflow.sample(
-                code=code,
-                code_padding_mask=code_padding_mask,
-                tokens=xt,
-                token_padding_mask=x_pad_mask,
-                t=t,
-            )
-            
-            ut = F.softplus(ut) # ensure positive rates
-            ins_probs = F.softmax(ins_logits / softmax_temp, dim=-1)
-            sub_probs = F.softmax(sub_logits / softmax_temp, dim=-1)
-            lambda_ins = ut[:, :, 0]
-            lambda_sub = ut[:, :, 1]
-            lambda_del = ut[:, :, 2]
-            adapt_h = get_adaptive_h(delta_h, t, self.model_editflow.scheduler)
-            
-            # Sample insertions and deletion/substitutions based on rates
-            ins_mask = torch.rand(
-                size=lambda_ins.shape, device=lambda_ins.device) < 1 - torch.exp(-adapt_h * lambda_ins)
-            del_sub_mask = torch.rand(
-                size=lambda_sub.shape, device=lambda_sub.device
-            ) < 1 - torch.exp(-adapt_h * (lambda_sub + lambda_del))
-
-            # For deletion/substitution, sample based on the relative rates
-            prob_del = torch.where(
-                del_sub_mask, lambda_del / (lambda_sub + lambda_del), torch.zeros_like(lambda_del))
-            del_mask = torch.bernoulli(prob_del).bool()
-            sub_mask = del_sub_mask & ~del_mask
-            assert sub_mask.sum() + del_mask.sum() == del_sub_mask.sum()
-
-            # Only sample tokens for non-pad positions, fill pad positions with TokenType.END
-            ins_tokens = torch.full(ins_probs.shape[:2], TokenType.END, dtype=torch.long, device=ins_probs.device)
-            sub_tokens = torch.full(sub_probs.shape[:2], TokenType.END, dtype=torch.long, device=sub_probs.device)
-            non_pad_mask = ~x_pad_mask
-            if non_pad_mask.any():
-                ins_sampled = torch.multinomial(ins_probs[non_pad_mask], num_samples=1, replacement=True).squeeze(-1)
-                sub_sampled = torch.multinomial(sub_probs[non_pad_mask], num_samples=1, replacement=True).squeeze(-1)
-                ins_tokens[non_pad_mask] = ins_sampled
-                sub_tokens[non_pad_mask] = sub_sampled
-
-            # Apply operations based on masks
-            xt[sub_mask] = sub_tokens[sub_mask]
-            xt = apply_ins_del_operations(
-                xt=xt,
-                ins_mask=ins_mask,
-                del_mask=del_mask,
-                ins_tokens=ins_tokens,
-                max_seq_len=self.model_editflow.max_len,
-            )
-            t = t + adapt_h
-        decoded_all.extend([decode_tokens(x) for x in xt])
-        decoded_all = list(set(decoded_all))
-        
-        finished = []
-        for decoded in decoded_all:
-            state = State()
-            samples = decoded.split(',')
-            for sample in samples:
-                if RXN_PATTERN.match(sample):
-                    rxn_idx = int(sample.lstrip('R'))
-                    rxn = self._rxn_matrix.reactions[rxn_idx]
-                    success = state.stack.push_rxn(rxn, rxn_idx)
-                    if not success: break
-                else:
-                    sample = get_reactants(sample, fpindex=self._fpindex, topk=1, use_edit_distance=use_edit_distance)
-                    if sample is None: break
-                    sample = sample[0]
-                    mol, mol_idx = sample.reactant, sample.index
-                    state.stack.push_mol(mol, mol_idx)
-            finished.append(state)
-        return finished
-    
-    def _evolve_editflow(
-        self,
-        gpu_lock: Lock | None = None,
-        num_samples: int = 1,
-    ) -> None:
-        scores = np.array([state.score for state in self._finished])
-        if scores.sum() == 0:
-            scores = np.ones_like(scores)
-        scores /= scores.sum()
-        states = [np.random.choice(self._finished, p=scores) for _ in range(num_samples)]
-        feat_list = [
-            featurize_stack(
-                state.stack,
-                end_token=True,
-            )
-            for state in states
-        ]
-        
-        if gpu_lock is not None:
-            gpu_lock.acquire()
-
-        inputs = self._collate_editflow(feat_list)['tokens'].to(self.device)
-        
-        code, code_padding_mask = self.code_editflow
-        code_size = list(code.size())
-        code_size[0] = len(inputs)
-        code = code.expand(code_size)
-        mask_size = list(code_padding_mask.size())
-        mask_size[0] = len(inputs)
-        code_padding_mask = code_padding_mask.expand(mask_size)
-
-        finished = self._predict_editflow(
-            code=code,
-            code_padding_mask=code_padding_mask,
-            tokens=inputs,
-        )
+            [state.stack.final_seq_topdown(product_limit=PRODUCT_LIMIT) for state in finished]
         self._add_finished_states(finished)
 
         if gpu_lock is not None:

@@ -15,7 +15,6 @@
 
 import enum
 import re
-from copy import copy
 
 
 _smiles_vocab = """H
@@ -184,22 +183,15 @@ class TokenType(enum.IntEnum):
     # MOL: 4~156 / RXN: 157~271
     RXN_MIN = MOL_END + len(_smiles_vocab) + 1  # 157
     RXN_MAX = RXN_MIN + NUM_REACTIONS - 1       # 271
-    EPS = RXN_MAX + 1                           # 272; for EditFlow
-
+    BU = RXN_MAX + 1
+    TD = BU + 1
+    
 
 _smiles_token_to_id = {token: i for i, token in enumerate(_smiles_vocab, start=1)}
 _smiles_token_max = max(_smiles_token_to_id.values())
 _smiles_token_pattern = re.compile("(" + "|".join(map(re.escape, sorted(_smiles_vocab, reverse=True))) + ")")
 
 _smiles_id_to_token = {i: token for i, token in enumerate(_smiles_vocab, start=TokenType.MOL_END + 1)}
-
-_token_id_to_token = copy(_smiles_id_to_token)
-_token_id_to_token[TokenType.END] = 'END'
-# separate BBs and RXNs with ','
-_token_id_to_token[TokenType.MOL_START] = _token_id_to_token[TokenType.MOL_END] = ','
-for idx in range(TokenType.RXN_MIN, TokenType.RXN_MAX + 1):
-    # ',' for rare cases of missing MOL_START
-    _token_id_to_token[idx] = f'R{idx - TokenType.RXN_MIN},'
 
 
 def tokenize_smiles(s_in: str):
@@ -212,12 +204,3 @@ def tokenize_smiles(s_in: str):
 def decode_smiles(smiles_ids):
     smiles = [_smiles_id_to_token.get(int(smiles_id)) for smiles_id in smiles_ids]
     return ''.join([s for s in smiles if s is not None])
-
-
-def decode_tokens(token_ids):
-    tokens = [_token_id_to_token.get(int(token_id)) for token_id in token_ids]
-    sequence = ''.join([t for t in tokens if t is not None])
-    sequence = sequence.split('END')[0]
-    sequence = sequence.strip(',')  # ignore first and last commas
-    sequence = re.sub(r',+', ',', sequence) # ,, -> ,
-    return sequence
